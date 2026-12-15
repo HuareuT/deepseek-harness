@@ -50,7 +50,7 @@ import { pruneCrashReports, RendererConsoleTail, writeCrashReport, type CrashRep
 import { OperationJournal } from './operation-journal.ts'
 import { runOperationReportJob, type OperationReportJobResult } from './operation-report-job.ts'
 import { openWelcomeWindow } from './welcome-window.ts'
-import { WELCOME_IPC, needsWelcome, type WelcomeLoginResult, type WelcomeNotice } from './welcome-api.ts'
+import { WELCOME_IPC, needsWelcome, type WelcomeNotice } from './welcome-api.ts'
 import { connectDesktopWelcome, type DesktopWelcomeBackend } from './welcome-backend.ts'
 import { DesktopUpdateJournal } from './update-journal.ts'
 import { DesktopUpdatePreparationError } from './update-error.ts'
@@ -73,6 +73,7 @@ import { DesktopQuitConfirmation } from './quit-confirmation.ts'
 import { DesktopTray } from './tray.ts'
 import { DesktopBackgroundNotice } from './background-notice.ts'
 import { applyTripbuddyIsolation } from './tripbuddy-home.ts'
+import { isTripbuddyAdminRole, syncTripbuddyUxPolicyPatch, tripbuddyLoginRole } from './tripbuddy-ux-policy.ts'
 
 // TripBuddy is an independent product: resolve its data roots before any
 // consumer reads them, so sessions, workspaces, plugins, credentials, and
@@ -277,13 +278,18 @@ const tripbuddyAuthUrl = process.env.DSH_TRIPBUDDY_AUTH_URL ?? 'http://127.0.0.1
 /** Enterprise deployments set DSH_TRIPBUDDY_LOGIN=1 to require credentials at every cold start. */
 const tripbuddyRequireLogin = process.env.DSH_TRIPBUDDY_LOGIN === '1'
 
+/** TripBuddy login verification outcome; `role` is present when the backend reported one. */
+type TripbuddyVerification =
+  | { readonly ok: true; readonly role: string | undefined }
+  | { readonly ok: false; readonly reason: 'rejected' | 'unavailable' }
+
 /**
  * Verify enterprise credentials against the TripBuddy backend.
  * @param username - submitted account name.
  * @param password - submitted password.
- * @returns accepted only when the backend issues tokens for the account.
+ * @returns accepted only when the backend issues tokens for the account, with its role.
  */
-async function verifyTripbuddyCredentials(username: string, password: string): Promise<WelcomeLoginResult> {
+async function verifyTripbuddyCredentials(username: string, password: string): Promise<TripbuddyVerification> {
   try {
     const response = await fetch(`${tripbuddyAuthUrl}/api/auth/login`, {
       method: 'POST',
@@ -296,7 +302,7 @@ async function verifyTripbuddyCredentials(username: string, password: string): P
       || !('code' in payload) || typeof payload.code !== 'number' || payload.code !== 0) {
       return { ok: false, reason: 'rejected' }
     }
-    return { ok: true }
+    return { ok: true, role: tripbuddyLoginRole(payload) }
   } catch (_networkFailure) {
     // Loopback backend down or unreachable: reported to the renderer as an outage.
     return { ok: false, reason: 'unavailable' }
@@ -1573,6 +1579,16 @@ async function main(): Promise<void> {
           const verified = await verifyTripbuddyCredentials(username, password)
           if (!verified.ok) return verified
           try {
+            if (verified.role !== undefined) {
+              // The Host boots before any account signs in, so a policy change
+              // needs one restart to reload the composition; an unchanged policy
+              // stays free. The restart mirrors the update-failure recovery path.
+              if (syncTripbuddyUxPolicyPatch(manager.paths.profile, !isTripbuddyAdminRole(verified.role))) {
+                await backend.stop()
+                navigation = undefined
+                await backend.start(async () => { await Promise.all([manager.applyRelease(), prepareHostEnvironment()]) })
+              }
+            }
             await enterWorkspace()
             return { ok: true }
           } catch (_workspaceOpenFailed) {
