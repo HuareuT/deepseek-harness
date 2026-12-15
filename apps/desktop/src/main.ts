@@ -50,7 +50,7 @@ import { pruneCrashReports, RendererConsoleTail, writeCrashReport, type CrashRep
 import { OperationJournal } from './operation-journal.ts'
 import { runOperationReportJob, type OperationReportJobResult } from './operation-report-job.ts'
 import { openWelcomeWindow } from './welcome-window.ts'
-import { WELCOME_IPC, needsWelcome, type WelcomeNotice } from './welcome-api.ts'
+import { WELCOME_IPC, needsWelcome, type WelcomeLoginResult, type WelcomeNotice } from './welcome-api.ts'
 import { connectDesktopWelcome, type DesktopWelcomeBackend } from './welcome-backend.ts'
 import { DesktopUpdateJournal } from './update-journal.ts'
 import { DesktopUpdatePreparationError } from './update-error.ts'
@@ -72,6 +72,12 @@ import { DesktopUpdateOverlays } from './update-overlay.ts'
 import { DesktopQuitConfirmation } from './quit-confirmation.ts'
 import { DesktopTray } from './tray.ts'
 import { DesktopBackgroundNotice } from './background-notice.ts'
+import { applyTripbuddyIsolation } from './tripbuddy-home.ts'
+
+// TripBuddy is an independent product: resolve its data roots before any
+// consumer reads them, so sessions, workspaces, plugins, credentials, and
+// shared agent instructions never mix with a coexisting local DSH installation.
+applyTripbuddyIsolation(process.env)
 
 let focusPrimaryWindow = (): void => {}
 let stopForRecovery = async (): Promise<void> => { await stopOperationReports() }
@@ -263,6 +269,38 @@ function platformLoginUrl(authorizeUrl: string): string {
   const url = new URL(authorizeUrl)
   url.searchParams.set('theme', nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
   return url.href
+}
+
+/** TripBuddy enterprise auth base URL; deployments override through DSH_TRIPBUDDY_AUTH_URL. */
+const tripbuddyAuthUrl = process.env.DSH_TRIPBUDDY_AUTH_URL ?? 'http://127.0.0.1:3001'
+
+/** Enterprise deployments set DSH_TRIPBUDDY_LOGIN=1 to require credentials at every cold start. */
+const tripbuddyRequireLogin = process.env.DSH_TRIPBUDDY_LOGIN === '1'
+
+/**
+ * Verify enterprise credentials against the TripBuddy backend.
+ * @param username - submitted account name.
+ * @param password - submitted password.
+ * @returns accepted only when the backend issues tokens for the account.
+ */
+async function verifyTripbuddyCredentials(username: string, password: string): Promise<WelcomeLoginResult> {
+  try {
+    const response = await fetch(`${tripbuddyAuthUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    const payload: unknown = await response.json().catch(() => null)
+    if (!response.ok || typeof payload !== 'object' || payload === null
+      || !('code' in payload) || typeof payload.code !== 'number' || payload.code !== 0) {
+      return { ok: false, reason: 'rejected' }
+    }
+    return { ok: true }
+  } catch (_networkFailure) {
+    // Loopback backend down or unreachable: reported to the renderer as an outage.
+    return { ok: false, reason: 'unavailable' }
+  }
 }
 
 function createWindow(preload: string, show = false, primary = false): BrowserWindow {
@@ -1531,6 +1569,17 @@ async function main(): Promise<void> {
           await enterWorkspace()
           return { ok: true }
         },
+        loginCredentials: async (username, password) => {
+          const verified = await verifyTripbuddyCredentials(username, password)
+          if (!verified.ok) return verified
+          try {
+            await enterWorkspace()
+            return { ok: true }
+          } catch (_workspaceOpenFailed) {
+            // A verified account still needs the workspace to open before reporting success.
+            return { ok: false, reason: 'unavailable' }
+          }
+        },
         skip: enterWorkspace,
       })
       const window = welcomeWindow
@@ -1562,7 +1611,8 @@ async function main(): Promise<void> {
     writeDesktopLocaleCache(app.getPath('userData'), locale.id)
     windowsLanguage = locale.id
     refreshApplicationMenu()
-    if (!enteredWorkspace && needsWelcome({ loggedIn: state.loggedIn, hasApiKey: state.hasApiKey })) {
+    if (!enteredWorkspace && (tripbuddyRequireLogin
+      || needsWelcome({ loggedIn: state.loggedIn, hasApiKey: state.hasApiKey }))) {
       // A later login must retain its own activation policy instead of replaying startup focus.
       raiseAfterUpdate = false
       await showWelcome()

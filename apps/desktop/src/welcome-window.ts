@@ -66,7 +66,7 @@ export async function openWelcomeWindow(locale: DesktopLocale, operations: Welco
     active = false
     for (const channel of [
       WELCOME_IPC.analyticsEnabled, WELCOME_IPC.analytics, WELCOME_IPC.takeNotice, WELCOME_IPC.saveApiKey,
-      WELCOME_IPC.skip, WELCOME_IPC.start, WELCOME_IPC.cancel, WELCOME_IPC.copyLink,
+      WELCOME_IPC.loginCredentials, WELCOME_IPC.skip, WELCOME_IPC.start, WELCOME_IPC.cancel, WELCOME_IPC.copyLink,
     ]) {
       ipcMain.removeHandler(channel)
     }
@@ -97,6 +97,14 @@ export async function openWelcomeWindow(locale: DesktopLocale, operations: Welco
     assertSender(event)
     if (typeof value !== 'string' || !/^[\x21-\x7e]+$/.test(value)) return { ok: false }
     return operations.saveApiKey(value)
+  })
+  ipcMain.handle(WELCOME_IPC.loginCredentials, async (event, username: unknown, password: unknown) => {
+    assertSender(event)
+    if (typeof username !== 'string' || typeof password !== 'string'
+      || username.length === 0 || username.length > 64 || password.length === 0 || password.length > 128) {
+      return { ok: false, reason: 'rejected' }
+    }
+    return operations.loginCredentials(username, password)
   })
   ipcMain.handle(WELCOME_IPC.skip, async (event) => {
     assertSender(event)

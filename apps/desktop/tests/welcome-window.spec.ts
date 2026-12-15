@@ -46,6 +46,7 @@ const operations = {
   cancelSignIn: async () => ({ links: { usageUrl: 'http://localhost/usage', topUpUrl: 'http://localhost/top_up' }, status: 'signed-out' as const, attempt: null }),
   copySignInLink: async () => undefined,
   saveApiKey: () => Promise.resolve({ ok: true as const }),
+  loginCredentials: async () => ({ ok: true as const }),
   skip: () => Promise.resolve(),
 }
 
@@ -115,10 +116,11 @@ describe('desktop welcome window', () => {
     const window = createWindow()
     electron.create.mockReturnValue(window)
     const saveApiKey = vi.fn(operations.saveApiKey)
+    const loginCredentials = vi.fn(operations.loginCredentials)
     const skip = vi.fn(operations.skip)
     const copySignInLink = vi.fn(operations.copySignInLink)
     const takeNotice = vi.fn(async () => 'session-expired' as const)
-    await openWelcomeWindow(resolveDesktopLocale('en'), { ...operations, saveApiKey, skip, copySignInLink, takeNotice })
+    await openWelcomeWindow(resolveDesktopLocale('en'), { ...operations, saveApiKey, loginCredentials, skip, copySignInLink, takeNotice })
     const own = { sender: window.webContents, senderFrame: window.webContents.mainFrame }
     const take = electron.handlers.get(WELCOME_IPC.takeNotice)!
     await expect(take({ ...own, senderFrame: {} })).rejects.toThrow('unowned frame')
@@ -131,6 +133,15 @@ describe('desktop welcome window', () => {
     expect(await save(own, 'bad key')).toEqual({ ok: false })
     expect(saveApiKey).not.toHaveBeenCalled()
     expect(await save(own, 'sk-test')).toEqual({ ok: true })
+    const login = electron.handlers.get(WELCOME_IPC.loginCredentials)!
+    await expect(login({ ...own, senderFrame: {} }, 'ops', 'secret')).rejects.toThrow('unowned frame')
+    await expect(login(own, 42, 'secret')).resolves.toEqual({ ok: false, reason: 'rejected' })
+    await expect(login(own, '', 'secret')).resolves.toEqual({ ok: false, reason: 'rejected' })
+    await expect(login(own, 'a'.repeat(65), 'secret')).resolves.toEqual({ ok: false, reason: 'rejected' })
+    await expect(login(own, 'ops', 'a'.repeat(129))).resolves.toEqual({ ok: false, reason: 'rejected' })
+    expect(loginCredentials).not.toHaveBeenCalled()
+    await expect(login(own, 'ops', 'secret')).resolves.toEqual({ ok: true })
+    expect(loginCredentials).toHaveBeenCalledExactlyOnceWith('ops', 'secret')
     await electron.handlers.get(WELCOME_IPC.skip)!(own)
     expect(skip).toHaveBeenCalledOnce()
     const copy = electron.handlers.get(WELCOME_IPC.copyLink)!

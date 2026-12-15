@@ -7,6 +7,7 @@ import type { DesktopLocale } from './locale.ts'
 /** Private native welcome channels, installed only while its window exists. */
 export const WELCOME_IPC = {
   saveApiKey: 'dsh-welcome:save-api-key',
+  loginCredentials: 'dsh-welcome:login-credentials',
   analytics: 'dsh-welcome:analytics',
   analyticsEnabled: 'dsh-welcome:analytics-enabled',
   skip: 'dsh-welcome:skip',
@@ -19,6 +20,11 @@ export const WELCOME_IPC = {
 
 /** Credential writes return a safe outcome without exposing Host diagnostics. */
 export type WelcomeSaveResult = { readonly ok: true } | { readonly ok: false }
+
+/** Enterprise sign-in outcome: accepted, rejected credentials, or an unreachable service. */
+export type WelcomeLoginResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: 'rejected' | 'unavailable' }
 
 /** One-time notification retained by the main process until Welcome receives it. */
 export type WelcomeNotice = 'session-expired'
@@ -46,6 +52,13 @@ export interface WelcomeOperations {
    * @returns whether the write completed, without private error details.
    */
   saveApiKey(value: string): Promise<WelcomeSaveResult>
+  /**
+   * Verify TripBuddy enterprise credentials and open the workspace on success.
+   * @param username - submitted account name.
+   * @param password - submitted password; never persisted beyond the request.
+   * @returns whether the sign-in succeeded, without credential details.
+   */
+  loginCredentials(username: string, password: string): Promise<WelcomeLoginResult>
   /**
    * Enter the workspace without writing an onboarding-completion setting.
    * @returns completion after the workspace opens.
