@@ -327,6 +327,7 @@ export class ClientEntries {
       if (entry.fiber?.state === ACTIVE) continue
       try {
         if (entry.fiber === undefined) throw new Error(`client-modules: ${id} import failed (see console)`)
+        console.warn('[tb-debug] entry', id, 'state', entry.fiber.state, 'options', JSON.stringify(entry.options).slice(0, 300))
         await entry.fiber.await()
         failures.push({ id, message: `client-modules: ${id} is waiting for activation` })
       } catch (error) {

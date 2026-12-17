@@ -19,6 +19,7 @@ import type { NpmFileSource } from '@deepseek-ai/dsh-plugin-detail/types'
 import { DetailReader, repositoryOf, type DetailLocation, type RepositoryLocation } from './detail.ts'
 import { repositoryFiles, type RepositoryFileOptions } from './detail-files.ts'
 import { normalizeIndexUrl } from './index-url.ts'
+import { authorizationOf, readMarketAuth, refreshMarketAuth } from './market-auth.ts'
 import { RepositoryCache } from './repository-cache.ts'
 import { parseIndexInWorker } from './parse-thread.ts'
 import { MarketSearch } from './search.ts'
@@ -67,6 +68,11 @@ export interface Config {
   detailNpmFileSources: NpmFileSource[]
   /** Hosts serving the GitLab repository files API. */
   detailGitlabHosts: string[]
+  /**
+   * Market session file the desktop login writes. When an HTTP index URL belongs to the session's API, its access
+   * token authenticates the index fetch and a 401 answer is retried once after refreshing the session.
+   */
+  marketAuthFile?: string
 }
 
 /** The exact diagnostic of a failure, including a non-Error rejection. */
@@ -123,6 +129,7 @@ export default class PluginMarket extends TypertRemoteService {
     detailGitTimeoutMs: z.natural().min(1).max(MAX_TIMER_DELAY_MS).default(60000),
     detailNpmFileSources: z.array(z.union(NPM_FILE_SOURCES)).min(1).default([...NPM_FILE_SOURCES]),
     detailGitlabHosts: z.array(z.string()).default(['gitlab.com']),
+    marketAuthFile: z.string(),
   })
 
   private readonly lifetime = new AbortController()
@@ -463,11 +470,25 @@ export default class PluginMarket extends TypertRemoteService {
   private async fetchIndexBody(
     url: string, signal: AbortSignal, failed: (reason: string, cause?: unknown) => RemoteError,
   ): Promise<Uint8Array> {
+    const auth = this.config.marketAuthFile === undefined ? undefined : await readMarketAuth(this.config.marketAuthFile, url)
     let response: Response
     try {
-      response = await fetch(url, { signal, redirect: 'error', headers: { accept: 'application/json' } })
+      response = await fetch(url, { signal, redirect: 'error', headers: { accept: 'application/json', ...authorizationOf(auth) } })
     } catch (error) {
       throw failed(causeChainOf(error), error)
+    }
+    if (response.status === 401 && auth !== undefined) {
+      await response.body?.cancel()
+      const refreshed = this.config.marketAuthFile === undefined
+        ? undefined
+        : await refreshMarketAuth(this.config.marketAuthFile, auth, signal).catch(() => undefined)
+      if (refreshed !== undefined) {
+        try {
+          response = await fetch(url, { signal, redirect: 'error', headers: { accept: 'application/json', ...authorizationOf(refreshed) } })
+        } catch (error) {
+          throw failed(causeChainOf(error), error)
+        }
+      }
     }
     if (!response.ok) {
       await response.body?.cancel()

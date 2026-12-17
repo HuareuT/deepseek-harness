@@ -161,6 +161,14 @@
     - id: ui-account-notifications
       name: '@deepseek-ai/dsh-client-ui-account-notifications'
 
+    # TripBuddy desktop launcher for `settings.launcher`: reads the signed-in
+    # enterprise identity from the product preload bridge. The TripBuddy shell
+    # disables `ui-settings-account` in the profile patch layer, so the seat has
+    # exactly one registrant per profile; plain Web keeps the upstream launcher.
+    - id: ui-tripbuddy-account
+      name: '@deepseek-ai/dsh-client-ui-tripbuddy-account'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+
     - id: settings-controller
       name: '@deepseek-ai/dsh-api-settings-controller'
 

@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { updateVolatile } from '@deepseek-ai/cosmokit'
 import { getDshRuntimeVersion } from '@deepseek-ai/dsh-app-boot'
@@ -47,6 +50,7 @@ async function mount(config: Partial<{
   detailGitTimeoutMs: number
   maxBytes: number
   cacheTtlMs: number
+  marketAuthFile: string
 }> = {}, options: {
   bundles?: BundleInfo[]
   exemptions?: Record<string, string[]>
@@ -297,6 +301,48 @@ it('matches a copy pnpm saved as a known host\'s shortcut with the index\'s HTTP
   serve(json(index([entry('hosted', {}, [release('1.1.0', { source: { type: 'git', url: 'https://github.com/o/plugins', commit: commit('b'), path: 'p' } })])])))
   const { market } = await mount({}, { bundles: [bundle('hosted', { version: '1.0.0', update: 'git', source: `github:o/plugins#${commit('a')}&path:/p` })] })
   expect((await read(market, URL_A)).entries[0]?.versions[0]?.update).toBe(true)
+})
+
+it('authenticates an HTTP index through the stored session and retries once after refreshing', async () => {
+  const path = join(await mkdtemp(join(tmpdir(), 'market-auth-')), 'registry-auth.json')
+  await writeFile(path, `${JSON.stringify({
+    apiUrl: 'https://api.example', registry: 'https://registry.example', username: 'ada', role: 'admin',
+    accessToken: 'T1', refreshToken: 'R1',
+  })}\n`, 'utf8')
+  const fetch = serve(
+    (init: RequestInit) => { expect(init.headers).toMatchObject({ authorization: 'Bearer T1' }); return Promise.resolve(json({}, { status: 401 })) },
+    () => Promise.resolve(json({ code: 0, data: { accessToken: 'T2', refreshToken: 'R2', user: { role: 'admin' } } })),
+    (init: RequestInit) => { expect(init.headers).toMatchObject({ authorization: 'Bearer T2' }); return Promise.resolve(json(index([entry('hosted')]))) },
+  )
+  const { market } = await mount({ indexes: ['https://api.example/index.json'], marketAuthFile: path })
+  expect(await read(market, 'https://api.example/index.json')).toMatchObject({ total: 1 })
+  expect(fetch).toHaveBeenCalledTimes(3)
+  expect(JSON.parse(await readFile(path, 'utf8'))).toMatchObject({ accessToken: 'T2', refreshToken: 'R2' })
+})
+
+it('reports the index 401 when the stored session cannot be refreshed', async () => {
+  const path = join(await mkdtemp(join(tmpdir(), 'market-auth-')), 'registry-auth.json')
+  await writeFile(path, `${JSON.stringify({
+    apiUrl: 'https://api.example', registry: 'https://registry.example', username: 'ada', role: 'user',
+    accessToken: 'T1', refreshToken: 'R1',
+  })}\n`, 'utf8')
+  serve(json({}, { status: 401 }), json({}, { status: 401 }))
+  const { market } = await mount({ indexes: ['https://api.example/index.json'], marketAuthFile: path })
+  await expect(await failure(read(market, 'https://api.example/index.json'))).toMatchObject({
+    code: 'plugin-market/fetch-failed', details: { reason: 'HTTP 401' },
+  })
+})
+
+it('leaves a foreign index anonymous when a session file is configured', async () => {
+  const path = join(await mkdtemp(join(tmpdir(), 'market-auth-')), 'registry-auth.json')
+  await writeFile(path, `${JSON.stringify({
+    apiUrl: 'https://api.example', registry: 'https://registry.example', username: 'ada', role: 'admin',
+    accessToken: 'T1', refreshToken: 'R1',
+  })}\n`, 'utf8')
+  const fetch = serve((init: RequestInit) => { expect(init.headers).not.toHaveProperty('authorization'); return Promise.resolve(json(index([entry('hosted')]))) })
+  const { market } = await mount({ indexes: [URL_A], marketAuthFile: path })
+  expect(await read(market, URL_A)).toMatchObject({ total: 1 })
+  expect(fetch).toHaveBeenCalledTimes(1)
 })
 
 it('shares concurrent reads, caches documents, and refetches on refresh or expiry', async () => {

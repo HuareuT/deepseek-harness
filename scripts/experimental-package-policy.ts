@@ -6,8 +6,7 @@
  * experimental name only through this map.
  */
 export const EXPERIMENTAL_PACKAGE_NAME_EXCEPTIONS: Readonly<Record<string, string>> = {
-  'packages/experimental/exec-host-local': '@deepseek-ai/dsh-exec-host-local',
-  'packages/experimental/exec-host-ssh-config': '@deepseek-ai/dsh-exec-host-ssh-config',
+  'packages/experimental/exec-host-local': '@deepseek-ai/dsh-exec-host-local',  'packages/experimental/exec-host-ssh-config': '@deepseek-ai/dsh-exec-host-ssh-config',
   'packages/experimental/exec-host': '@deepseek-ai/dsh-exec-host',
   'packages/experimental/exec-host-ssh': '@deepseek-ai/dsh-exec-host-ssh',
   'packages/experimental/tool-exec-host': '@deepseek-ai/dsh-tool-exec-host',
@@ -47,7 +46,13 @@ export const EXPERIMENTAL_PACKAGE_NAME_EXCEPTIONS: Readonly<Record<string, strin
   'packages/experimental/client-ui-sidechat': '@deepseek-ai/dsh-client-ui-sidechat',
   'packages/experimental/client-ui-slot-inspector': '@deepseek-ai/dsh-client-ui-slot-inspector',
   'packages/experimental/llm-mock': '@deepseek-ai/dsh-llm-mock',
-} satisfies Record<`packages/experimental/${string}`, `@deepseek-ai/dsh-${string}`>
+  // TripBuddy product plugin: the fork's private admin console, published to
+  // the product registry rather than the dsh npm family.
+  'packages/experimental/tb-admin': '@tripbuddy/tb-admin',
+} satisfies Record<`packages/experimental/${string}`, `@deepseek-ai/dsh-${string}` | `@tripbuddy/${string}`>
+
+/** npm scope carrying TripBuddy product packages inside this repository. */
+const TRIPBUDDY_PACKAGE_NAME_PREFIX = '@tripbuddy/'
 
 /** Legacy npm namespace, allowed only in `LEGACY_PREFIXED_EXPERIMENTAL_PACKAGE_DIRECTORIES`. */
 export const EXPERIMENTAL_PACKAGE_NAME_PREFIX = '@deepseek-ai/dsh-experimental-'
@@ -113,7 +118,7 @@ export function isExperimentalPackageName(name: string): boolean {
  */
 export function hasExperimentalPackageReference(reference: string): boolean {
   const normalized = reference.replaceAll('\\', '/')
-  return [...normalized.matchAll(/(?:^|[/:\u0000])(@deepseek-ai\/[^/@?#:\s]+)(?=$|[/@?#:])/g)]
+  return [...normalized.matchAll(/(?:^|[/:\u0000])((?:@deepseek-ai|@tripbuddy)\/[^/@?#:\s]+)(?=$|[/@?#:])/g)]
     .some(([, name]) => name !== undefined && isExperimentalPackageName(name))
 }
 
@@ -124,6 +129,7 @@ export function hasExperimentalPackageReference(reference: string): boolean {
  */
 export function experimentalPackageRecordNamespace(name: string): string | undefined {
   if (!isExperimentalPackageName(name)) return undefined
+  if (name.startsWith(TRIPBUDDY_PACKAGE_NAME_PREFIX)) return name.slice(TRIPBUDDY_PACKAGE_NAME_PREFIX.length)
   return name.slice(name.startsWith(EXPERIMENTAL_PACKAGE_NAME_PREFIX) ? EXPERIMENTAL_PACKAGE_NAME_PREFIX.length : '@deepseek-ai/dsh-'.length)
 }
 

@@ -73,7 +73,13 @@ import { DesktopQuitConfirmation } from './quit-confirmation.ts'
 import { DesktopTray } from './tray.ts'
 import { DesktopBackgroundNotice } from './background-notice.ts'
 import { applyTripbuddyIsolation } from './tripbuddy-home.ts'
-import { isTripbuddyAdminRole, syncTripbuddyUxPolicyPatch, tripbuddyLoginRole } from './tripbuddy-ux-policy.ts'
+import { createTripbuddySessionStore } from './tripbuddy-session.ts'
+import { clearTripbuddyMarketAuth, writeTripbuddyMarketSession, type TripbuddyMarketSession } from './tripbuddy-market-auth.ts'
+import { syncTripbuddyUxPolicyPatch } from './tripbuddy-ux-policy.ts'
+import { tripbuddyPluginRegistry } from './tripbuddy-plugin-registry.ts'
+import { clearTripbuddyCredentials, createTripbuddyDesktopLogin, tripbuddyAuthUrl, tripbuddyCredentialsPath, writeTripbuddyCredentials, type TripbuddyLoginSession } from './tripbuddy-desktop-login.ts'
+import { applyTripbuddyRelaySession, clearTripbuddyRelay } from './tripbuddy-llm-relay.ts'
+import { startTripbuddyRelayRefresh, TRIPBUDDY_RELAY_REFRESH_INTERVAL_MS } from './tripbuddy-relay-refresh.ts'
 
 // TripBuddy is an independent product: resolve its data roots before any
 // consumer reads them, so sessions, workspaces, plugins, credentials, and
@@ -272,43 +278,6 @@ function platformLoginUrl(authorizeUrl: string): string {
   return url.href
 }
 
-/** TripBuddy enterprise auth base URL; deployments override through DSH_TRIPBUDDY_AUTH_URL. */
-const tripbuddyAuthUrl = process.env.DSH_TRIPBUDDY_AUTH_URL ?? 'http://127.0.0.1:3001'
-
-/** Enterprise deployments set DSH_TRIPBUDDY_LOGIN=1 to require credentials at every cold start. */
-const tripbuddyRequireLogin = process.env.DSH_TRIPBUDDY_LOGIN === '1'
-
-/** TripBuddy login verification outcome; `role` is present when the backend reported one. */
-type TripbuddyVerification =
-  | { readonly ok: true; readonly role: string | undefined }
-  | { readonly ok: false; readonly reason: 'rejected' | 'unavailable' }
-
-/**
- * Verify enterprise credentials against the TripBuddy backend.
- * @param username - submitted account name.
- * @param password - submitted password.
- * @returns accepted only when the backend issues tokens for the account, with its role.
- */
-async function verifyTripbuddyCredentials(username: string, password: string): Promise<TripbuddyVerification> {
-  try {
-    const response = await fetch(`${tripbuddyAuthUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username, password }),
-      signal: AbortSignal.timeout(10_000),
-    })
-    const payload: unknown = await response.json().catch(() => null)
-    if (!response.ok || typeof payload !== 'object' || payload === null
-      || !('code' in payload) || typeof payload.code !== 'number' || payload.code !== 0) {
-      return { ok: false, reason: 'rejected' }
-    }
-    return { ok: true, role: tripbuddyLoginRole(payload) }
-  } catch (_networkFailure) {
-    // Loopback backend down or unreachable: reported to the renderer as an outage.
-    return { ok: false, reason: 'unavailable' }
-  }
-}
-
 function createWindow(preload: string, show = false, primary = false): BrowserWindow {
   const window = new BrowserWindow({
     width: 1280,
@@ -479,6 +448,82 @@ async function main(): Promise<void> {
     if (failure?.status === 'rejected') throw failure.reason
   }
   let enteredWorkspace = false
+  // TripBuddy identity survives until sign-out; who/signOut IPC read and drop it, and
+  // commits publish to the main window so its launcher follows sign-in and sign-out.
+  const tripbuddySession = createTripbuddySessionStore()
+  /** Publish the committed TripBuddy identity to the main window's account launcher. */
+  const publishTripbuddyIdentity = (): void => {
+    const window = mainWindow
+    if (window === undefined || window.isDestroyed()) return
+    window.webContents.send(DESKTOP_IPC.tripbuddyIdentityChanged, tripbuddySession.get() ?? null)
+  }
+  /** @param session - completed TripBuddy login; its tokens authorize market reads and installs. */
+  /** Stops the model-relay grant refresh loop; undefined while signed out. */
+  let stopRelayRefresh: (() => void) | undefined
+  const marketSessionOf = (session: TripbuddyLoginSession): TripbuddyMarketSession => ({
+    apiUrl: tripbuddyAuthUrl(process.env),
+    registry: tripbuddyPluginRegistry(process.env),
+    username: session.username,
+    roles: session.roles.map(({ code }) => code),
+    menus: session.menus,
+    isAdmin: session.isAdmin,
+    accessToken: session.accessToken,
+    refreshToken: session.refreshToken,
+  })
+  /**
+   * Remember one completed session in every consumer the profile owns.
+   *
+   * Persists the identity, the market session file, the registry token the backend minted,
+   * cold-start credentials, the entry-visibility policy, and the model-relay credential
+   * with its provider row; restarts the Host when the profile patches changed so the
+   * next composition reflects the account.
+   * @param session - the completed login to remember.
+   */
+  const commitTripbuddySession = async (session: TripbuddyLoginSession): Promise<void> => {
+    tripbuddySession.remember({ username: session.username, roles: session.roles, menus: session.menus, isAdmin: session.isAdmin })
+    publishTripbuddyIdentity()
+    const marketChanged = await writeTripbuddyMarketSession(manager.paths.profile, process.env,
+      marketSessionOf(session), session.registryToken)
+    await writeTripbuddyCredentials(tripbuddyCredentialsPath(app.getPath('userData')), {
+      apiUrl: tripbuddyAuthUrl(process.env), userId: session.userId, username: session.username,
+      displayName: session.displayName, refreshToken: session.refreshToken,
+      roles: session.roles, menus: session.menus, isAdmin: session.isAdmin,
+    })
+    const relayChanged = await applyTripbuddyRelaySession(
+      manager.paths.profile, process.env, tripbuddyAuthUrl(process.env), session.accessToken)
+    const policyChanged = syncTripbuddyUxPolicyPatch(manager.paths.profile, !session.isAdmin)
+    if (marketChanged || policyChanged || relayChanged) {
+      // The Host boots before any account signs in, so a composition change needs one
+      // restart to reload it; an unchanged composition stays free.
+      await backend.stop()
+      navigation = undefined
+      await backend.start(async () => { await Promise.all([manager.applyRelease(), prepareHostEnvironment()]) })
+    }
+    // The companion keeps the committed grant current: relay models added later and
+    // silently revalidated sessions reach the running Host without another sign-in.
+    if (stopRelayRefresh === undefined) {
+      stopRelayRefresh = startTripbuddyRelayRefresh({
+        // TRIPBUDDY_RELAY_REFRESH_MS shortens the interval for development and tests.
+        intervalMs: Number(process.env.TRIPBUDDY_RELAY_REFRESH_MS) || TRIPBUDDY_RELAY_REFRESH_INTERVAL_MS,
+        accessToken: async () => (await tripbuddyLogin.restore().catch(() => undefined))?.accessToken,
+        apply: async accessToken => await applyTripbuddyRelaySession(
+          manager.paths.profile, process.env, tripbuddyAuthUrl(process.env), accessToken),
+      })
+    }
+  }
+  const tripbuddyLogin = createTripbuddyDesktopLogin({
+    apiUrl: () => tripbuddyAuthUrl(process.env),
+    credentialsPath: () => tripbuddyCredentialsPath(app.getPath('userData')),
+    openExternal: url => shell.openExternal(url),
+    commit: commitTripbuddySession,
+  })
+  tripbuddyLogin.onChange((state) => {
+    if (quitting) return
+    if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
+    if (state.status === 'credential-stored' && state.attempt?.phase === 'succeeded' && !enteredWorkspace) {
+      void enterWorkspace({ activate: false }).catch(() => undefined)
+    }
+  })
   // NSIS passes --updated when it launches the application after installation.
   let raiseAfterUpdate = process.platform === 'win32' && process.argv.includes('--updated')
   let shellInstallerOwnsQuit = false
@@ -626,7 +671,6 @@ async function main(): Promise<void> {
         const accountBackend = welcomeBackend.account
         stopAccount = accountBackend.watch((state) => {
           if (quitting) return
-          if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
           const attempt = state.attempt
           if (attempt?.phase === 'waiting-browser' && attempt.authorizeUrl !== undefined && openedAttempt !== attempt.id) {
             openedAttempt = attempt.id
@@ -638,6 +682,8 @@ async function main(): Promise<void> {
           }
           if (state.status === 'credential-stored' && attempt?.phase === 'succeeded' && welcomeWindow !== undefined) void enterWorkspace({ activate: false }).catch(() => undefined)
           if (previousAccountStatus === 'credential-stored' && state.status === 'signed-out') {
+            // DeepSeek-account sign-out never re-opens the TripBuddy welcome flow.
+            if (tripbuddySession.get() !== undefined) return
             void readWelcomeState().then(async (value) => {
               if (needsWelcome(value) && !quitting) {
                 if (enteredWorkspace) {
@@ -645,7 +691,6 @@ async function main(): Promise<void> {
                   refreshApplicationMenu()
                 }
                 await showWelcome()
-                if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
               }
               return undefined
             }).catch(() => undefined)
@@ -655,15 +700,13 @@ async function main(): Promise<void> {
           // The stream reconnects; a transport failure does not change account state.
         }, () => {
           void readWelcomeState().then(async (value) => {
-            if (!needsWelcome(value) || quitting) return
+            if (!needsWelcome(value) || quitting || tripbuddySession.get() !== undefined) return
             pendingWelcomeNotice = 'session-expired'
             if (enteredWorkspace) {
               enteredWorkspace = false
               refreshApplicationMenu()
             }
             await showWelcome()
-            const state = await accountBackend.state()
-            if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
           }).catch(() => undefined)
         }, (enabled) => { analyticsEnabled = enabled })
       },
@@ -1056,6 +1099,26 @@ async function main(): Promise<void> {
   ipcMain.handle(DESKTOP_IPC.deviceInfo, (event) => {
     assertProductSender(event)
     return readDeviceInfo()
+  })
+  ipcMain.handle(DESKTOP_IPC.tripbuddyWho, (event) => {
+    assertProductSender(event)
+    return tripbuddySession.get() ?? null
+  })
+  ipcMain.handle(DESKTOP_IPC.tripbuddySignOut, async (event) => {
+    assertProductSender(event)
+    tripbuddySession.clear()
+    stopRelayRefresh?.()
+    stopRelayRefresh = undefined
+    clearTripbuddyMarketAuth(manager.paths.profile, process.env)
+    clearTripbuddyRelay(manager.paths.profile, process.env)
+    await clearTripbuddyCredentials(tripbuddyCredentialsPath(app.getPath('userData')))
+    publishTripbuddyIdentity()
+    // Mirrors the Platform sign-out transition: leave the workspace, then show the welcome window.
+    if (enteredWorkspace) {
+      enteredWorkspace = false
+      refreshApplicationMenu()
+    }
+    await showWelcome()
   })
   ipcMain.handle(DESKTOP_IPC.onboardingApiKey, async (event) => {
     assertProductSender(event)
@@ -1553,57 +1616,19 @@ async function main(): Promise<void> {
           pendingWelcomeNotice = undefined
           return Promise.resolve(notice)
         },
-        startSignIn: async () => {
-          if (welcomeBackend === undefined) throw new Error('desktop welcome: backend unavailable')
-          return welcomeBackend.account.start(desktopClientMetadata(locale.id))
-        },
-        cancelSignIn: async (id) => {
-          if (welcomeBackend === undefined) throw new Error('desktop welcome: backend unavailable')
-          return welcomeBackend.account.cancel(id)
-        },
+        startSignIn: () => tripbuddyLogin.start(),
+        cancelSignIn: id => tripbuddyLogin.cancel(id),
         copySignInLink: async (id) => {
-          const state = await welcomeBackend?.account.state()
-          if (state?.attempt?.id !== id || state.attempt.phase !== 'waiting-browser' || state.attempt.authorizeUrl === undefined) {
-            throw new Error('desktop welcome: login link is unavailable')
-          }
-          await clipboard.writeText(platformLoginUrl(state.attempt.authorizeUrl))
-        },
-        saveApiKey: async (apiKey) => {
-          if (backend.host === undefined || welcomeBackend === undefined) return { ok: false }
-          const saved = await welcomeBackend.save(apiKey)
-          if (!saved.ok) return saved
-          await enterWorkspace()
-          return { ok: true }
-        },
-        loginCredentials: async (username, password) => {
-          const verified = await verifyTripbuddyCredentials(username, password)
-          if (!verified.ok) return verified
-          try {
-            if (verified.role !== undefined) {
-              // The Host boots before any account signs in, so a policy change
-              // needs one restart to reload the composition; an unchanged policy
-              // stays free. The restart mirrors the update-failure recovery path.
-              if (syncTripbuddyUxPolicyPatch(manager.paths.profile, !isTripbuddyAdminRole(verified.role))) {
-                await backend.stop()
-                navigation = undefined
-                await backend.start(async () => { await Promise.all([manager.applyRelease(), prepareHostEnvironment()]) })
-              }
-            }
-            await enterWorkspace()
-            return { ok: true }
-          } catch (_workspaceOpenFailed) {
-            // A verified account still needs the workspace to open before reporting success.
-            return { ok: false, reason: 'unavailable' }
-          }
+          const url = tripbuddyLogin.authorizeUrl(id)
+          if (url === undefined) throw new Error('desktop welcome: login link is unavailable')
+          await clipboard.writeText(url)
         },
         skip: enterWorkspace,
       })
       const window = welcomeWindow
       window.once('closed', () => {
-        void welcomeBackend?.account.state().then((state) => {
-          if (state.attempt !== null && !enteredWorkspace) return welcomeBackend?.account.cancel(state.attempt.id)
-          return undefined
-        }).catch(() => undefined)
+        const view = tripbuddyLogin.view()
+        if (view.attempt !== null && !enteredWorkspace) void tripbuddyLogin.cancel(view.attempt.id)
       })
       window.once('closed', () => {
         if (welcomeWindow === window) welcomeWindow = undefined
@@ -1627,14 +1652,18 @@ async function main(): Promise<void> {
     writeDesktopLocaleCache(app.getPath('userData'), locale.id)
     windowsLanguage = locale.id
     refreshApplicationMenu()
-    if (!enteredWorkspace && (tripbuddyRequireLogin
-      || needsWelcome({ loggedIn: state.loggedIn, hasApiKey: state.hasApiKey }))) {
-      // A later login must retain its own activation policy instead of replaying startup focus.
-      raiseAfterUpdate = false
-      await showWelcome()
-    } else {
-      await enterWorkspace()
+    if (!enteredWorkspace) {
+      const restored = await tripbuddyLogin.restore().catch(() => undefined)
+      if (restored === undefined) {
+        // A later login must retain its own activation policy instead of replaying startup focus.
+        raiseAfterUpdate = false
+        await showWelcome()
+        return
+      }
+      await commitTripbuddySession(restored)
+      if (isQuitting() || backend.state.phase !== 'ready') return
     }
+    await enterWorkspace()
   }
   focusPrimaryWindow = () => {
     if (quitting) return
@@ -1678,6 +1707,8 @@ async function main(): Promise<void> {
     updateSchedule.dispose()
     updateDialog.dispose()
     mandatoryUI?.dispose()
+    stopRelayRefresh?.()
+    stopRelayRefresh = undefined
     void Promise.all([stopOperationReports(), Promise.resolve(mandatoryPolicy?.dispose()).then(() => policyAuth?.dispose()),
       backend.close().then(async () => { await operationJournal?.drain(500) }, async (error: unknown) => {
         await operationJournal?.drain(500)

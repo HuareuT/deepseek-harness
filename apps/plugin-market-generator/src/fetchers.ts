@@ -19,6 +19,21 @@ const run = promisify(execFile)
 /** Public npm registry whose package identity permits npm download statistics. */
 export const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/'
 
+/** Private registry bearer token from the `PLUGIN_MARKET_REGISTRY_TOKEN` environment. */
+const REGISTRY_TOKEN: string | undefined = process.env.PLUGIN_MARKET_REGISTRY_TOKEN
+
+/**
+ * Authorization header for one registry request when a private registry token is configured
+ * and the request addresses the CLI `--registry` origin, so the token never leaks to another host.
+ * @param target - the URL about to be fetched.
+ * @param registry - registry base URL ending in `/`, the only origin the token belongs to.
+ * @returns the fetch `headers` field, or nothing when no token applies.
+ */
+export function registryAuthorization(target: string, registry: string): { headers: { authorization: string } } | undefined {
+  if (REGISTRY_TOKEN === undefined || new URL(target).origin !== new URL(registry).origin) return undefined
+  return { headers: { authorization: `Bearer ${REGISTRY_TOKEN}` } }
+}
+
 /** Network limits for one source. */
 export interface FetchLimits {
   readonly timeoutMs: number
@@ -50,7 +65,8 @@ export function cacheKey(value: string): string {
  * @returns the parsed document.
  */
 export async function npmPackument(registry: string, name: string, limits: FetchLimits): Promise<Packument> {
-  const response = await fetch(new URL(name.replace('/', '%2f'), registry), { signal: AbortSignal.timeout(limits.timeoutMs) })
+  const url = new URL(name.replace('/', '%2f'), registry)
+  const response = await fetch(url, { signal: AbortSignal.timeout(limits.timeoutMs), ...registryAuthorization(url.href, registry) })
   if (!response.ok) throw new Error(`${name}: registry answered HTTP ${response.status}`)
   return await response.json() as Packument
 }
@@ -98,14 +114,18 @@ function unpack(bytes: Uint8Array, label: string, maxBytes: number): Promise<Pac
  * @param version - exact version.
  * @param dist - the version's registry `dist` fields.
  * @param limits - request deadline and size bound.
+ * @param registry - registry base URL ending in `/`, the only origin a configured private token belongs to.
  * @returns the package files and its manifest.
  */
 export async function npmTarball(
   name: string, version: string, dist: { readonly tarball?: unknown; readonly integrity?: unknown } | undefined, limits: FetchLimits,
+  registry: string,
 ): Promise<{ files: PackageFiles; manifest: Manifest }> {
   const label = `${name}@${version}`
   if (typeof dist?.tarball !== 'string' || typeof dist.integrity !== 'string') throw new Error(`${label}: registry lists no tarball with integrity`)
-  const response = await fetch(dist.tarball, { signal: AbortSignal.timeout(limits.timeoutMs) })
+  const response = await fetch(dist.tarball, {
+    signal: AbortSignal.timeout(limits.timeoutMs), ...registryAuthorization(dist.tarball, registry),
+  })
   if (!response.ok) throw new Error(`${label}: tarball answered HTTP ${response.status}`)
   const chunks: Uint8Array[] = []
   let total = 0

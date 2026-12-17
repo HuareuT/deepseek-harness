@@ -49,6 +49,9 @@ export const DESKTOP_IPC = {
   sharedTexture: 'dsh-desktop:shared-texture',
   sharedTextureImported: 'dsh-desktop:shared-texture-imported',
   sharedTextureReleased: 'dsh-desktop:shared-texture-released',
+  tripbuddyWho: 'dsh-desktop:tripbuddy-who',
+  tripbuddySignOut: 'dsh-desktop:tripbuddy-sign-out',
+  tripbuddyIdentityChanged: 'dsh-desktop:tripbuddy-identity-changed',
 } as const
 
 /** Desktop release update state rendered by desktop-owned UI. */
@@ -94,6 +97,27 @@ export interface DesktopUpdatePresentation {
   readonly configurationError?: DesktopChannelState['error']
 }
 
+/**
+ * One role of the signed-in TripBuddy account, as the enterprise backend reports it.
+ */
+export interface DesktopAccountRole {
+  readonly code: string
+  readonly name: string
+}
+
+/**
+ * Signed-in TripBuddy account identity answered by {@link DshDesktopProductApi.account};
+ * `roles`, `menus`, and `isAdmin` carry what the enterprise backend granted.
+ */
+export interface DesktopAccountIdentity {
+  readonly username: string
+  readonly roles: readonly DesktopAccountRole[]
+  /** Admin-console menu codes the account's roles grant. */
+  readonly menus: readonly string[]
+  /** Whether any role the account holds carries the administrator switch. */
+  readonly isAdmin: boolean
+}
+
 /** Product documents cannot supply update versions, package URLs, or installation authorization. */
 export interface DshDesktopProductApi {
   readonly fileActions: DesktopFileActions
@@ -117,6 +141,22 @@ export interface DshDesktopProductApi {
     status(): Promise<DesktopUpdatePresentation>
     open(): Promise<void>
     subscribe(listener: (state: DesktopUpdatePresentation) => void): () => void
+  }
+  /**
+   * TripBuddy enterprise identity held by this process; absent when the
+   * desktop shell did not accept a login, including plain Web clients.
+   */
+  readonly account: {
+    /** @returns the signed-in TripBuddy identity, or null when no login is remembered. */
+    who(): Promise<DesktopAccountIdentity | null>
+    /** Clear the remembered identity and return to the welcome login window. */
+    signOut(): Promise<void>
+    /**
+     * Observe committed identity changes: login remembers one, sign-out drops it.
+     * @param listener - receives the committed identity, null after sign-out.
+     * @returns an unsubscribe function.
+     */
+    subscribe(listener: (identity: DesktopAccountIdentity | null) => void): () => void
   }
 }
 

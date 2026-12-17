@@ -1,98 +1,152 @@
-/** Desktop welcome presentation; account and credential operations stay in the preload. */
+/** Desktop welcome presentation; account and authorization operations stay in the preload. */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { SyntheticEvent } from 'react'
 import { Toast } from '@deepseek-ai/dsh-client-ui-primitives/src/client/Toast.tsx'
-import type { WelcomeApi, WelcomeLoginResult } from '../welcome-api.ts'
+import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives/src/client/StateDot.tsx'
+import type { TripbuddyAccountView } from '../welcome-api.ts'
+import type { WelcomeApi } from '../welcome-api.ts'
+
+type Page = 'entry' | 'account'
 
 /**
- * Render the TripBuddy enterprise sign-in page using shell-owned operations and localized copy.
- * A successful account verification closes the window from the main process.
+ * Render the standalone welcome flow using shell-owned operations and localized copy.
+ * Clearing the account attempt returns the sign-in entry to its initial choice.
  * @param props.api - isolated preload API; no account credentials reach the renderer.
- * @returns the credentials form with a fixed bottom action.
+ * @returns welcome pages with fixed bottom actions.
  */
 export function Welcome({ api }: { api: WelcomeApi }) {
   const { messages: m } = api
   const [expiryNotice, setExpiryNotice] = useState(false)
-  const [usernameDraft, setUsernameDraft] = useState('')
-  const [passwordDraft, setPasswordDraft] = useState('')
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  const busyRef = useRef(false)
+  const [page, setPage] = useState<Page>('entry')
+  const pageRef = useRef<Page>('entry')
+  const visiblePage = useRef<Page>('entry')
+  const [attempt, setAttempt] = useState<TripbuddyAccountView['attempt']>(null)
+  const attemptRef = useRef<TripbuddyAccountView['attempt']>(null)
+  const [starting, setStarting] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
+  const [copyFeedback, setCopyFeedback] = useState<{ status: 'idle' | 'busy' | 'copied' | 'failed' }>({ status: 'idle' })
+  const copyState = copyFeedback.status
   const mounted = useRef(true)
-  const input = useRef<HTMLInputElement>(null)
+  const revision = useRef(0)
+
+  function navigate(next: Page) {
+    pageRef.current = next
+    setPage(next)
+  }
+  function showAccount(state: TripbuddyAccountView) {
+    if (state.attempt === null && pageRef.current === 'entry') return
+    attemptRef.current = state.attempt
+    setAttempt(state.attempt)
+    setStarting(false)
+    setCopyFeedback({ status: 'idle' })
+    navigate(state.attempt === null ? 'entry' : 'account')
+  }
 
   useEffect(() => {
     mounted.current = true
     document.documentElement.lang = api.id
     document.title = m.welcomeTitle
-    void api.takeNotice().then((notice) => {
-      if (mounted.current && notice === 'session-expired') setExpiryNotice(true)
-    }).catch((_closedChannel: unknown) => {
-      // A closed Welcome IPC channel must not interrupt the sign-in page.
+    const takeNotice = (): void => {
+      void api.takeNotice().then((notice) => {
+        if (mounted.current && notice === 'session-expired') setExpiryNotice(true)
+      }).catch((_closedChannel: unknown) => {
+        // A closed Welcome IPC channel must not interrupt the sign-in page.
+      })
+    }
+    takeNotice()
+    const stop = api.onAccountState((state) => {
+      revision.current++
+      takeNotice()
+      showAccount(state)
     })
-    return () => { mounted.current = false }
+    return () => { mounted.current = false; stop() }
   }, [api, m.welcomeTitle])
 
-  useEffect(() => { input.current?.focus() }, [])
+  useEffect(() => {
+    if (page === 'entry' && visiblePage.current !== 'entry') void api.analytics?.('auth_page_view', {})
+    visiblePage.current = page
+  }, [page, api])
 
-  async function signIn(event: SyntheticEvent) {
-    event.preventDefault()
-    if (busyRef.current) return
-    const username = usernameDraft.trim()
-    if (username === '' || passwordDraft === '') {
-      setError(m.welcomeCredentialsBlank)
-      input.current?.focus()
-      return
-    }
-    busyRef.current = true
-    setBusy(true)
-    setError('')
-    let result: WelcomeLoginResult
+  useEffect(() => {
+    if (copyState !== 'copied' && copyState !== 'failed') return
+    const timer = setTimeout(() => { setCopyFeedback({ status: 'idle' }) }, 2000)
+    return () => { clearTimeout(timer) }
+  }, [copyState])
+
+  async function start() {
+    navigate('account')
+    setStarting(true)
+    setAttempt(null)
+    attemptRef.current = null
+    const current = ++revision.current
     try {
-      result = await api.loginCredentials(username, passwordDraft)
-    } catch (_invokeFailed) {
-      // A broken IPC channel fails like an unreachable sign-in service.
-      result = { ok: false, reason: 'unavailable' }
-    } finally {
-      busyRef.current = false
-      if (mounted.current) setBusy(false)
-    }
-    if (mounted.current && !result.ok) {
-      setError(result.reason === 'rejected' ? m.welcomeCredentialsFailed : m.welcomeCredentialsUnavailable)
-      input.current?.focus()
+      const state = await api.startSignIn()
+      if (mounted.current && revision.current === current) showAccount(state)
+    } catch {
+      if (mounted.current && revision.current === current) setStarting(false)
     }
   }
-
-  const dismissExpiry = useCallback((): void => { setExpiryNotice(false) }, [])
+  async function cancel() {
+    if (cancelling || attemptRef.current === null) return
+    setCancelling(true)
+    const current = ++revision.current
+    let state: TripbuddyAccountView | undefined
+    try {
+      state = await api.cancelSignIn(attemptRef.current.id)
+    } catch (_cancelFailed) {
+      // The current attempt remains visible so cancellation can be retried.
+    } finally {
+      if (mounted.current) setCancelling(false)
+    }
+    if (state !== undefined && mounted.current && revision.current === current) showAccount(state)
+  }
+  async function copyLink() {
+    const current = attemptRef.current
+    if (current?.phase !== 'waiting-browser' || (copyState === 'busy' || copyState === 'copied')) return
+    setCopyFeedback({ status: 'busy' })
+    try {
+      await api.copySignInLink(current.id)
+      if (mounted.current && attemptRef.current === current) setCopyFeedback({ status: 'copied' })
+    } catch {
+      if (mounted.current && attemptRef.current === current) setCopyFeedback({ status: 'failed' })
+    }
+  }
+  const dismissExpiryNotice = useCallback((): void => { setExpiryNotice(false) }, [])
+  const phase = starting ? 'initializing' : attempt?.phase ?? 'failed'
+  const waiting = phase === 'waiting-browser'
+  const failed = phase === 'expired' || phase === 'failed'
+  const title = phase === 'initializing' ? m.welcomeAuthStarting
+    : waiting ? m.welcomeAuthWaiting : phase === 'expired' ? m.welcomeAuthExpired
+      : phase === 'failed' ? m.welcomeAuthFailed : m.welcomeAuthExchanging
+  const heading = page === 'entry' ? 'welcome-heading' : 'auth-status'
 
   return <>
-    {expiryNotice && <Toast text={m.welcomeSessionExpired} onDone={dismissExpiry} />}
+    {expiryNotice && <Toast text={m.welcomeSessionExpired} onDone={dismissExpiryNotice} />}
     <div className="titlebar" aria-hidden="true" />
-    <main className="welcome" aria-labelledby="welcome-heading">
+    <main className="welcome" aria-labelledby={heading}>
       <img className="brand" src="assets/welcome-brand.svg" alt={m.welcomeBrand} width="472" height="40" />
-      <div id="tagline" className="tagline">
+      <div id="tagline" className="tagline" hidden={page !== 'entry'}>
         <h1 id="welcome-heading"><span>{m.welcomeTaglineBefore}</span><em>{m.welcomeTaglineBrand}</em><span>{m.welcomeTaglineAfter}</span></h1>
         <p id="welcome-description">{m.welcomeDescription}</p>
       </div>
-      <form id="credentials-form" className="key-form" noValidate onSubmit={(event) => { void signIn(event) }} aria-busy={busy}>
-        <div className="key-field">
-          <label className="visually-hidden" htmlFor="credentials-username">{m.welcomeCredentialsUsername}</label>
-          <input ref={input} id="credentials-username" type="text" autoComplete="username" autoCapitalize="off" autoCorrect="off" spellCheck={false} required
-            placeholder={m.welcomeCredentialsUsername} value={usernameDraft} disabled={busy}
-            aria-describedby="credentials-error" aria-invalid={error !== ''}
-            onChange={(event) => { setUsernameDraft(event.target.value); setError('') }} />
-        </div>
-        <div className="key-field">
-          <label className="visually-hidden" htmlFor="credentials-password">{m.welcomeCredentialsPassword}</label>
-          <input id="credentials-password" type="password" autoComplete="current-password" required
-            placeholder={m.welcomeCredentialsPassword} value={passwordDraft} disabled={busy}
-            aria-describedby="credentials-error" aria-invalid={error !== ''}
-            onChange={(event) => { setPasswordDraft(event.target.value); setError('') }} />
-        </div>
-        <p id="credentials-error" className="key-error" role="alert" hidden={error === ''}>{error}</p>
-      </form>
-      <div id="entry-actions" className="actions">
-        <button id="sign-in" className="primary" type="submit" form="credentials-form" disabled={busy}>{m.welcomeSignIn}</button>
+      <section id="auth-page" className={`key-heading ${waiting ? 'auth-waiting' : phase === 'expired' ? 'auth-expired' : ''}`}
+        hidden={page !== 'account'} aria-live="polite">
+        <h1 id="auth-status">{title}</h1>
+        <p id="auth-description" hidden={!waiting && phase !== 'expired'}>{waiting ? m.welcomeAuthWaitingDescription : m.welcomeAuthExpiredDescription}</p>
+        <button id="auth-copy" className="copy-link" type="button" hidden={!waiting} disabled={!waiting || (copyState === 'busy' || copyState === 'copied')} onClick={() => { void copyLink() }}>
+          {copyState === 'copied' ? m.welcomeAuthCopied : copyState === 'failed' ? m.welcomeAuthCopyFailed : m.welcomeAuthCopyLink}
+        </button>
+      </section>
+      <div id="auth-actions" className="actions" hidden={page !== 'account'}>
+        <button id="auth-loading" className="primary" type="button" hidden={failed} disabled aria-label={m.welcomeAuthExchanging}>
+          <StateDot state="ongoing" size={16} className="welcome-loading" />
+        </button>
+        <button id="auth-retry" className="primary" type="button" hidden={!failed} onClick={() => { void api.analytics?.('auth_page_click', { button_name: 'sign_in' }); void start() }}>{m.welcomeAuthRetry}</button>
+        <button id="auth-cancel" className="secondary" type="button" hidden={failed}
+          disabled={cancelling || phase === 'committing' || phase === 'succeeded' || (phase === 'initializing' && !attempt?.id)}
+          onClick={() => { void cancel() }}>{m.welcomeAuthCancel}</button>
+      </div>
+      <div id="entry-actions" className="actions" hidden={page !== 'entry'}>
+        <button id="sign-in" className="primary" type="button" onClick={() => { void api.analytics?.('auth_page_click', { button_name: 'sign_in' }); void start() }}>{m.welcomeSignIn}</button>
       </div>
     </main>
   </>

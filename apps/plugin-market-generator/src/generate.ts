@@ -186,7 +186,7 @@ async function readNpm(source: Extract<Source, { kind: 'npm' }>, options: Genera
   const file = cache.file('npm', options.registry, options.inlineIconBytes, source.name, releases.map(release => release.version.version).sort())
   const cached = cache.plugins(file)
   if (cached !== undefined) return cached
-  const { files, manifest } = await npmTarball(source.name, highest, packument.versions?.[highest]?.dist, options.limits)
+  const { files, manifest } = await npmTarball(source.name, highest, packument.versions?.[highest]?.dist, options.limits, options.registry)
   const icons: IconFile[] = []
   const display = await readDisplay(files, manifest, `${source.name}@${highest}`, options, icons)
   const plugins = [entryOf(source.name, releases.map(release => release.version.version === highest ? { ...release, display } : release))]

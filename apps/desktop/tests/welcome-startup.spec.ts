@@ -6,7 +6,9 @@ vi.mock('../src/web-document.ts', () => ({
 import { afterEach, expect, it, vi } from 'vitest'
 import type { BrowserWindowConstructorOptions } from 'electron'
 import type { DesktopLocale } from '../src/locale.ts'
-import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
+import type { AccountView, SignInAttemptId } from '@deepseek-ai/dsh-deepseek-account/types'
+import type { TripbuddyAccountView } from '../src/welcome-api.ts'
+import type { TripbuddyLoginSession } from '../src/tripbuddy-desktop-login.ts'
 import type { WelcomeOperations } from '../src/welcome-api.ts'
 import { DESKTOP_IPC } from '../src/ipc.ts'
 
@@ -42,6 +44,11 @@ const state = vi.hoisted(() => ({
   menu: vi.fn(),
   operations: undefined as WelcomeOperations | undefined,
   nativeTheme: { themeSource: 'system', shouldUseDarkColors: false, on: vi.fn(), removeListener: vi.fn() },
+  tripbuddyListener: undefined as ((view: TripbuddyAccountView) => void) | undefined,
+  tripbuddyStart: vi.fn<() => Promise<TripbuddyAccountView>>().mockResolvedValue({ status: 'signed-out', attempt: null }),
+  tripbuddyCancel: vi.fn<(id: string) => Promise<TripbuddyAccountView>>().mockResolvedValue({ status: 'signed-out', attempt: null }),
+  tripbuddyRestore: vi.fn<() => Promise<TripbuddyLoginSession | undefined>>().mockResolvedValue(undefined),
+  tripbuddyAuthorizeUrl: vi.fn<(id: string) => string | undefined>().mockReturnValue(undefined),
 }))
 
 vi.mock('../src/crash-report.ts', async importOriginal => ({
@@ -51,6 +58,7 @@ vi.mock('../src/crash-report.ts', async importOriginal => ({
 }))
 vi.mock('electron', () => ({
   clipboard: { writeText: state.copy },
+  shell: { openExternal: vi.fn(async () => {}) },
   app: {
     isPackaged: false,
     name: 'Harness',
@@ -112,6 +120,7 @@ vi.mock('../src/login-shell-environment.ts', async importOriginal => ({
   readDesktopLoginShellEnvironment: async (base: NodeJS.ProcessEnv) => ({ environment: base, failures: [] }),
 }))
 vi.mock('../src/project-manager.ts', () => ({ DesktopProjectManager: class {
+  paths = { profile: '/profile' }
   applyRelease = vi.fn(async () => {})
   canRecoverProfile = vi.fn(() => true)
 } }))
@@ -146,6 +155,32 @@ vi.mock('../src/welcome-backend.ts', () => ({
       state: state.accountState,
     },
   }),
+}))
+vi.mock('../src/tripbuddy-desktop-login.ts', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../src/tripbuddy-desktop-login.ts')>()
+  return {
+    ...original,
+    createTripbuddyDesktopLogin: () => ({
+      view: () => ({ status: 'signed-out', attempt: null }) as TripbuddyAccountView,
+      onChange: (listener: (view: TripbuddyAccountView) => void) => {
+        state.tripbuddyListener = listener
+        return () => {}
+      },
+      start: () => state.tripbuddyStart(),
+      cancel: (id: string) => state.tripbuddyCancel(id),
+      authorizeUrl: (id: string) => state.tripbuddyAuthorizeUrl(id),
+      restore: () => state.tripbuddyRestore(),
+    }),
+    clearTripbuddyCredentials: vi.fn(async () => {}),
+    writeTripbuddyCredentials: vi.fn(async () => undefined),
+  }
+})
+vi.mock('../src/tripbuddy-market-auth.ts', () => ({
+  clearTripbuddyMarketAuth: vi.fn(),
+  writeTripbuddyMarketSession: vi.fn(),
+}))
+vi.mock('../src/tripbuddy-ux-policy.ts', () => ({
+  syncTripbuddyUxPolicyPatch: vi.fn(() => false),
 }))
 vi.mock('node:fs/promises', async importOriginal => ({
   ...await importOriginal<typeof import('node:fs/promises')>(),
@@ -185,6 +220,11 @@ it.each([false, true])('starts welcome onboarding without carrying update focus 
   state.themePreference = updated ? 'dark' : 'light'
   state.hasApiKey = false
   state.operations = undefined
+  state.tripbuddyListener = undefined
+  state.tripbuddyStart.mockResolvedValue({ status: 'signed-out', attempt: null })
+  state.tripbuddyCancel.mockResolvedValue({ status: 'signed-out', attempt: null })
+  state.tripbuddyRestore.mockResolvedValue(undefined)
+  state.tripbuddyAuthorizeUrl.mockReturnValue(undefined)
   state.accountState.mockResolvedValue({ status: 'signed-out', attempt: null, links: { usageUrl: '', topUpUrl: '' } })
   if (updated) vi.stubGlobal('process', { ...process, platform: 'win32', argv: ['desktop', '--updated'] })
   vi.useFakeTimers()
@@ -223,6 +263,7 @@ it.each([false, true])('starts welcome onboarding without carrying update focus 
     loading.resolve(undefined)
   }
   await vi.waitFor(() => { expect(state.operations).toBeDefined() })
+  expect(state.tripbuddyRestore).toHaveBeenCalledOnce()
   expect(state.startHost).toHaveBeenCalledOnce()
   expect(state.loadWorkspace).toHaveBeenCalledExactlyOnceWith('dsh-app://app/')
   expect(state.showWorkspace).not.toHaveBeenCalled()
@@ -230,21 +271,16 @@ it.each([false, true])('starts welcome onboarding without carrying update focus 
   expect(state.welcomeLocale).toMatchObject({ id: 'zh-CN' })
   expect(await state.operations!.takeNotice()).toBeUndefined()
   expect(state.dialogLocale!().id).toBe('zh-CN')
-  const attemptId = 'login' as NonNullable<AccountView['attempt']>['id']
-  const account: AccountView = { status: 'signed-out', links: { usageUrl: '', topUpUrl: '' },
-    attempt: { id: attemptId, phase: 'waiting-browser', authorizeUrl: 'https://example.test/login' } }
-  state.accountState.mockResolvedValue(account)
-  await state.operations!.copySignInLink(attemptId)
-  expect(state.copy).toHaveBeenCalledExactlyOnceWith('https://example.test/login?theme=light')
-  state.nativeTheme.shouldUseDarkColors = true
-  await state.operations!.copySignInLink(attemptId)
-  expect(state.copy).toHaveBeenLastCalledWith('https://example.test/login?theme=dark')
-  state.nativeTheme.shouldUseDarkColors = false
-  await expect(state.operations!.copySignInLink('stale' as typeof attemptId)).rejects.toThrow('login link is unavailable')
-  state.accountState.mockResolvedValue({ ...account, attempt: { id: attemptId, phase: 'expired' } })
+  const attemptId = 'login' as SignInAttemptId
   await expect(state.operations!.copySignInLink(attemptId)).rejects.toThrow('login link is unavailable')
-  expect(state.copy).toHaveBeenCalledTimes(2)
+  state.tripbuddyAuthorizeUrl.mockReturnValue('https://example.test/login')
+  await state.operations!.copySignInLink(attemptId)
+  expect(state.copy).toHaveBeenCalledExactlyOnceWith('https://example.test/login')
+  state.tripbuddyAuthorizeUrl.mockReturnValue(undefined)
+  await expect(state.operations!.copySignInLink('stale')).rejects.toThrow('login link is unavailable')
+  expect(state.copy).toHaveBeenCalledTimes(1)
   await state.operations!.skip()
+  expect(state.tripbuddyStart).not.toHaveBeenCalled()
   expect(state.loadWorkspace).not.toHaveBeenCalled()
   expect(state.showWorkspace).toHaveBeenCalledOnce()
   expect(state.moveTopWorkspace).not.toHaveBeenCalled()
@@ -275,31 +311,24 @@ it.each([false, true])('starts welcome onboarding without carrying update focus 
   expect(state.menu).toHaveBeenCalledTimes(initialMenus + 1)
   expect(await bootstrap(event)).toEqual({ languages: ['en-US'], preference: 'en' })
   const welcomeCount = state.beforeWelcome.mock.calls.length
-  state.hasApiKey = true
-  state.accountListener!({ ...account, status: 'credential-stored', attempt: null })
-  state.accountListener!({ ...account, status: 'signed-out', attempt: null })
-  state.expiryListener!()
-  await vi.advanceTimersByTimeAsync(0)
-  expect(state.beforeWelcome).toHaveBeenCalledTimes(welcomeCount)
-  expect(await state.operations!.takeNotice()).toBeUndefined()
-  state.hasApiKey = false
-  state.accountListener!({ ...account, status: 'credential-stored', attempt: null })
-  state.accountListener!({ ...account, status: 'signed-out', attempt: null })
+  state.accountListener!({ status: 'credential-stored' as const, links: { usageUrl: '', topUpUrl: '' }, attempt: null })
+  state.accountListener!({ status: 'signed-out' as const, links: { usageUrl: '', topUpUrl: '' }, attempt: null })
   state.expiryListener!()
   await vi.waitFor(() => { expect(state.beforeWelcome).toHaveBeenCalledTimes(welcomeCount + 1) })
   expect(await state.operations!.takeNotice()).toBe('session-expired')
   expect(await state.operations!.takeNotice()).toBeUndefined()
-  state.accountListener!({ ...account, status: 'signed-out', attempt: null })
+  state.accountListener!({ status: 'signed-out' as const, links: { usageUrl: '', topUpUrl: '' }, attempt: null })
   await vi.advanceTimersByTimeAsync(0)
   expect(await state.operations!.takeNotice()).toBeUndefined()
-  state.accountListener!({ ...account, status: 'credential-stored', attempt: null })
-  state.accountListener!({ ...account, status: 'signed-out', attempt: null })
+  state.accountListener!({ status: 'credential-stored' as const, links: { usageUrl: '', topUpUrl: '' }, attempt: null })
+  state.accountListener!({ status: 'signed-out' as const, links: { usageUrl: '', topUpUrl: '' }, attempt: null })
   await vi.advanceTimersByTimeAsync(0)
   expect(await state.operations!.takeNotice()).toBeUndefined()
   state.showWorkspace.mockClear()
   state.focusWorkspace.mockClear()
   vi.stubEnv('DSH_DESKTOP_OPEN_DEVTOOLS', '1')
-  state.accountListener!({ ...account, status: 'credential-stored', attempt: { id: attemptId, phase: 'succeeded' } })
+  state.accountListener!({ status: 'credential-stored' as const, links: { usageUrl: '', topUpUrl: '' },
+    attempt: { id: attemptId, phase: 'succeeded' as const } })
   await vi.waitFor(() => { expect(state.showInactiveWorkspace).toHaveBeenCalledOnce() })
   expect(state.showWorkspace).not.toHaveBeenCalled()
   expect(state.focusWorkspace).not.toHaveBeenCalled()
@@ -308,5 +337,67 @@ it.each([false, true])('starts welcome onboarding without carrying update focus 
   state.appListeners.get('open-url')!({ preventDefault: vi.fn() }, 'dsh://open')
   expect(state.showWorkspace).toHaveBeenCalledOnce()
   expect(state.focusWorkspace).toHaveBeenCalledOnce()
+})
 
+it('skips the welcome flow when a stored TripBuddy credential still refreshes', async () => {
+  vi.resetModules()
+  vi.clearAllMocks()
+  state.preference = 'zh'
+  state.themePreference = 'system'
+  state.hasApiKey = false
+  state.operations = undefined
+  state.tripbuddyListener = undefined
+  state.accountState.mockResolvedValue({ status: 'signed-out', attempt: null, links: { usageUrl: '', topUpUrl: '' } })
+  state.tripbuddyRestore.mockResolvedValueOnce({
+    userId: 1, username: 'admin', displayName: 'Admin', roles: [{ code: 'admin', name: 'Admin' }],
+    menus: ['user-management', 'role-management'], isAdmin: true, accessToken: 'token', refreshToken: 'refresh', registryToken: undefined,
+  })
+  vi.stubEnv('DSH_CLIENT_VERSION', '1.2.3')
+  vi.stubEnv('DSH_DESKTOP_DEV_PROJECT_DIR', '/development-profile')
+  vi.stubEnv('DSH_DESKTOP_NODE_BINARY', '/runtime/node')
+  vi.stubEnv('DSH_DESKTOP_PNPM_ENTRY', '/runtime/pnpm')
+  vi.stubEnv('DSH_DESKTOP_DSH_DIR', '/runtime/dsh')
+  vi.stubEnv('DSH_DESKTOP_PRIMARY_RUNTIME_DIR', '/runtime/primary-runtime')
+  vi.stubEnv('DSH_DESKTOP_HOST_INSPECT_PORT', undefined)
+  vi.stubEnv('DSH_DESKTOP_OPEN_DEVTOOLS', '0')
+  vi.stubEnv('DSH_DESKTOP_MANDATORY_UPDATE_CONFIG', undefined)
+  vi.stubEnv('DSH_DESKTOP_UPDATE_JOURNAL_DIR', undefined)
+  await import('../src/main.ts')
+  await vi.waitFor(() => { expect(state.loadWorkspace).toHaveBeenCalledExactlyOnceWith('dsh-app://app/') })
+  await vi.waitFor(() => { expect(state.showWorkspace).toHaveBeenCalledOnce() })
+  expect(state.beforeWelcome).not.toHaveBeenCalled()
+  expect(state.operations).toBeUndefined()
+})
+
+it('forwards TripBuddy login notifications to the welcome window and completes sign-in', async () => {
+  vi.resetModules()
+  vi.clearAllMocks()
+  state.preference = 'zh'
+  state.themePreference = 'system'
+  state.hasApiKey = false
+  state.operations = undefined
+  state.tripbuddyListener = undefined
+  state.accountState.mockResolvedValue({ status: 'signed-out', attempt: null, links: { usageUrl: '', topUpUrl: '' } })
+  state.tripbuddyRestore.mockResolvedValue(undefined)
+  vi.stubEnv('DSH_CLIENT_VERSION', '1.2.3')
+  vi.stubEnv('DSH_DESKTOP_DEV_PROJECT_DIR', '/development-profile')
+  vi.stubEnv('DSH_DESKTOP_NODE_BINARY', '/runtime/node')
+  vi.stubEnv('DSH_DESKTOP_PNPM_ENTRY', '/runtime/pnpm')
+  vi.stubEnv('DSH_DESKTOP_DSH_DIR', '/runtime/dsh')
+  vi.stubEnv('DSH_DESKTOP_PRIMARY_RUNTIME_DIR', '/runtime/primary-runtime')
+  vi.stubEnv('DSH_DESKTOP_HOST_INSPECT_PORT', undefined)
+  vi.stubEnv('DSH_DESKTOP_OPEN_DEVTOOLS', '0')
+  vi.stubEnv('DSH_DESKTOP_MANDATORY_UPDATE_CONFIG', undefined)
+  vi.stubEnv('DSH_DESKTOP_UPDATE_JOURNAL_DIR', undefined)
+  await import('../src/main.ts')
+  await vi.waitFor(() => { expect(state.tripbuddyListener).toBeDefined() })
+  await vi.waitFor(() => { expect(state.operations).toBeDefined() })
+  const operations = state.operations!
+  await operations.startSignIn()
+  expect(state.tripbuddyStart).toHaveBeenCalledOnce()
+  state.tripbuddyListener!({ status: 'credential-stored', attempt: { id: 'login', phase: 'succeeded' } })
+  await vi.waitFor(() => { expect(state.showInactiveWorkspace).toHaveBeenCalledOnce() })
+  expect(state.showWorkspace).not.toHaveBeenCalled()
+  expect(state.loadWorkspace).toHaveBeenCalledExactlyOnceWith('dsh-app://app/')
+  expect(state.closeWelcome).toHaveBeenCalledOnce()
 })

@@ -24,6 +24,8 @@ import type { DesktopRelease } from './release.ts'
 import { readDesktopRuntime } from './runtime-tree.ts'
 import { initProfile, readProfileManifest, writeProfileBundles, removeLinkProjections, sanitizeProfile } from '@deepseek-ai/dsh-app-boot'
 import { PROFILE_TEMPLATES, type ProfileTemplate } from '@deepseek-ai/dsh-official-bundles'
+import { syncTripbuddyUxPolicyPatch } from './tripbuddy-ux-policy.ts'
+import { syncTripbuddyPluginRegistry } from './tripbuddy-plugin-registry.ts'
 
 const PROJECT_NAME = '@deepseek-ai/dsh-desktop-runtime'
 const DSH_PACKAGE = '@deepseek-ai/dsh'
@@ -87,6 +89,9 @@ export class DesktopProjectManager {
       migrateProfileSettings(this.paths.profile)
       createPluginProfile(this.paths.profile)
       removeLinkProjections(this.paths.profile)
+      syncTripbuddyPluginRegistry(this.paths.profile, process.env)
+      // The product account rows are policy invariants, present before any login state exists.
+      syncTripbuddyUxPolicyPatch(this.paths.profile, true)
     })
   }
 

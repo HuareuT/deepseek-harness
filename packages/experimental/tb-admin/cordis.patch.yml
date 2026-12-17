@@ -1,0 +1,6 @@
+# TripBuddy admin console row. The entry activates with the bundle that declares it.
+- insert:
+    - id: tb-admin
+      name: '@tripbuddy/tb-admin'
+      # Empty on purpose: the sessionFile and embedUrl defaults in the plugin's Config apply.
+      config: {}

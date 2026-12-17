@@ -569,8 +569,12 @@
     # request from the `llm-deepseek:` settings section over this entry, with the
     # key coming from the credential store below. Thinking defaults are a deployment
     # choice.
+    # TripBuddy: disabled. The managed relay provider row serves the DeepSeek
+    # models through our own gateway, and the official card would otherwise stay
+    # unconfigured on the Models page.
     - id: llm-deepseek
       name: '@deepseek-ai/dsh-llm-deepseek-api-key'
+      disabled: true
 
     - id: llm-deepseek-account
       name: '@deepseek-ai/dsh-llm-deepseek-account'

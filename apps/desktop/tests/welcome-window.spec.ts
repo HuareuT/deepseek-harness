@@ -42,11 +42,9 @@ beforeEach(() => { electron.create.mockReset(); electron.handlers.clear() })
 const operations = {
   analyticsEnabled: async () => true,
   takeNotice: async () => undefined,
-  startSignIn: async () => ({ links: { usageUrl: 'http://localhost/usage', topUpUrl: 'http://localhost/top_up' }, status: 'signed-out' as const, attempt: null }),
-  cancelSignIn: async () => ({ links: { usageUrl: 'http://localhost/usage', topUpUrl: 'http://localhost/top_up' }, status: 'signed-out' as const, attempt: null }),
+  startSignIn: async () => ({ status: 'signed-out' as const, attempt: null }),
+  cancelSignIn: async () => ({ status: 'signed-out' as const, attempt: null }),
   copySignInLink: async () => undefined,
-  saveApiKey: () => Promise.resolve({ ok: true as const }),
-  loginCredentials: async () => ({ ok: true as const }),
   skip: () => Promise.resolve(),
 }
 
@@ -115,33 +113,16 @@ describe('desktop welcome window', () => {
   it('accepts actions only from its own top frame and removes handlers on close', async () => {
     const window = createWindow()
     electron.create.mockReturnValue(window)
-    const saveApiKey = vi.fn(operations.saveApiKey)
-    const loginCredentials = vi.fn(operations.loginCredentials)
     const skip = vi.fn(operations.skip)
     const copySignInLink = vi.fn(operations.copySignInLink)
     const takeNotice = vi.fn(async () => 'session-expired' as const)
-    await openWelcomeWindow(resolveDesktopLocale('en'), { ...operations, saveApiKey, loginCredentials, skip, copySignInLink, takeNotice })
+    await openWelcomeWindow(resolveDesktopLocale('en'), { ...operations, skip, copySignInLink, takeNotice })
     const own = { sender: window.webContents, senderFrame: window.webContents.mainFrame }
     const take = electron.handlers.get(WELCOME_IPC.takeNotice)!
     await expect(take({ ...own, senderFrame: {} })).rejects.toThrow('unowned frame')
     expect(takeNotice).not.toHaveBeenCalled()
     expect(await take(own)).toBe('session-expired')
     expect(takeNotice).toHaveBeenCalledOnce()
-    const save = electron.handlers.get(WELCOME_IPC.saveApiKey)!
-    await expect(save({ sender: {}, senderFrame: {} }, 'sk-test')).rejects.toThrow('unowned frame')
-    await expect(save({ ...own, senderFrame: {} }, 'sk-test')).rejects.toThrow('unowned frame')
-    expect(await save(own, 'bad key')).toEqual({ ok: false })
-    expect(saveApiKey).not.toHaveBeenCalled()
-    expect(await save(own, 'sk-test')).toEqual({ ok: true })
-    const login = electron.handlers.get(WELCOME_IPC.loginCredentials)!
-    await expect(login({ ...own, senderFrame: {} }, 'ops', 'secret')).rejects.toThrow('unowned frame')
-    await expect(login(own, 42, 'secret')).resolves.toEqual({ ok: false, reason: 'rejected' })
-    await expect(login(own, '', 'secret')).resolves.toEqual({ ok: false, reason: 'rejected' })
-    await expect(login(own, 'a'.repeat(65), 'secret')).resolves.toEqual({ ok: false, reason: 'rejected' })
-    await expect(login(own, 'ops', 'a'.repeat(129))).resolves.toEqual({ ok: false, reason: 'rejected' })
-    expect(loginCredentials).not.toHaveBeenCalled()
-    await expect(login(own, 'ops', 'secret')).resolves.toEqual({ ok: true })
-    expect(loginCredentials).toHaveBeenCalledExactlyOnceWith('ops', 'secret')
     await electron.handlers.get(WELCOME_IPC.skip)!(own)
     expect(skip).toHaveBeenCalledOnce()
     const copy = electron.handlers.get(WELCOME_IPC.copyLink)!
@@ -191,11 +172,9 @@ describe('desktop welcome window', () => {
     expect(electron.handlers.size).toBe(0)
   })
 
-  it('shows the entry after logout only without a separately configured API key', () => {
-    expect(needsWelcome({ loggedIn: true, hasApiKey: false })).toBe(false)
-    expect(needsWelcome({ loggedIn: false, hasApiKey: false })).toBe(true)
-    expect(needsWelcome({ loggedIn: false, hasApiKey: true })).toBe(false)
-    expect(needsWelcome({ loggedIn: true, hasApiKey: true })).toBe(false)
+  it('treats any missing login credential as requiring the welcome flow', () => {
+    expect(needsWelcome({ loggedIn: true })).toBe(false)
+    expect(needsWelcome({ loggedIn: false })).toBe(true)
   })
 })
 
@@ -211,11 +190,11 @@ it('accepts only permitted event fields and reads the current policy over IPC', 
   enabled = false
   expect(await policy(own)).toBe(false)
   const report = electron.handlers.get(WELCOME_IPC.analytics)!
-  await report(own, 'auth_page_click', { button_name: 'api-key' })
-  expect(analytics).toHaveBeenLastCalledWith('auth_page_click', { button_name: 'api-key' })
-  await expect(report(own, 'auth_page_click', { button_name: 'api-key', token: 'private' })).rejects.toThrow('invalid analytics')
+  await report(own, 'auth_page_click', { button_name: 'sign_in' })
+  expect(analytics).toHaveBeenLastCalledWith('auth_page_click', { button_name: 'sign_in' })
+  await expect(report(own, 'auth_page_click', { button_name: 'sign_in', token: 'private' })).rejects.toThrow('invalid analytics')
   await expect(report(own, 'desktop_app_launch', {})).rejects.toThrow('invalid analytics')
   await expect(report(own, 'auth_page_view', null)).rejects.toThrow('invalid analytics')
-  await report(own, 'api_key_save_click', {})
-  expect(analytics).toHaveBeenLastCalledWith('api_key_save_click', {})
+  await expect(report(own, 'auth_page_click', { button_name: 'api-key' })).rejects.toThrow('invalid analytics')
+  await expect(report(own, 'auth_page_view', { extra: 'field' })).rejects.toThrow('invalid analytics')
 })

@@ -120,6 +120,7 @@
     { "path": "./packages/client/ui-settings-general/tsconfig.host.json" },
     { "path": "./packages/client/ui-tool/tsconfig.host.json" },
     { "path": "./packages/client/ui-user-questions/tsconfig.host.json" },
+    { "path": "./packages/client/ui-tripbuddy-account/tsconfig.host.json" },
 
     { "path": "./packages/host/product-telemetry-otel" },
     { "path": "./packages/boot/config-editor" },
@@ -268,6 +269,7 @@
     { "path": "./packages/experimental/forge-bundle" },
     { "path": "./packages/experimental/client-ui-forge/tsconfig.host.json" },
     { "path": "./packages/experimental/client-ui-sidechat/tsconfig.host.json" },
+    { "path": "./packages/experimental/tb-admin/tsconfig.host.json" },
     { "path": "./packages/session-query/tool-session-list" },
     { "path": "./packages/session/session-title-llm" },
     { "path": "./packages/session/session-title-first-prompt-llm" },
